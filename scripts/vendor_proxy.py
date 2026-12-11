@@ -1,34 +1,21 @@
 #!/usr/bin/env python3
-"""Local proxy between the rtc-cpp test binaries and the credential vendor.
+"""Local proxy from the rtc-cpp test binaries to the credential vendor.
 
-The test binaries need Twilio access tokens and a few Video REST calls (room
-creation, subscribe rules). They don't get Twilio credentials: they POST their
-JSON request to TWILIO_TEST_VENDOR_URL, which points here. This proxy attaches
-a GitHub Actions OIDC token minted for the vendor's audience, forwards the body
-unchanged to the vendor (a Twilio Serverless Function, see
-twilio-internal/video-sdk-e2e-credential-vendor), and returns the vendor's
-status and body unchanged. The vendor checks the OIDC token's repository,
-workflow, ref and runner before it signs anything.
+Each POST is forwarded unchanged to --upstream with a GitHub OIDC token for
+that audience; the vendor's status and body come back unchanged. Callers must
+send the per-job key in X-Vendor-Proxy-Key.
 
-Inputs:
-  - stdin: two lines, ACTIONS_ID_TOKEN_REQUEST_URL then
-    ACTIONS_ID_TOKEN_REQUEST_TOKEN. They come on stdin, not in the environment
-    or on the command line, so a test binary running as the same user can't
-    read them from /proc/<pid>/environ or `ps`. With them anyone can request an
-    OIDC token for any audience, the AWS role's included, for the rest of the
-    job.
-  - --upstream: the vendor endpoint, which is also the OIDC audience: the
-    vendor only accepts tokens minted for its own URL.
-  - --bind: the address to listen on; the port is picked by the OS.
-  - --ready-file: once listening, the proxy writes its URL there.
+stdin carries three lines: ACTIONS_ID_TOKEN_REQUEST_URL,
+ACTIONS_ID_TOKEN_REQUEST_TOKEN and the key. Passing them this way keeps them
+out of `ps` and /proc/<pid>/environ. It doesn't stop code that has root.
 
-Logging policy: this repo's Actions logs are public. The proxy logs one line
-per request (method, status, duration), never a request or response body, a
-header, or a token. OIDC failures log the exception type only.
+The logs are public: one status line per request, never bodies, headers or tokens.
 """
 
 import argparse
 import base64
+import hmac
+import http.client
 import http.server
 import json
 import os
@@ -39,20 +26,31 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-# The vendor's requests are small JSON objects; this only stops a runaway client.
+KEY_HEADER = "X-Vendor-Proxy-Key"
 MAX_BODY_BYTES = 64 * 1024
-OIDC_TIMEOUT_SECONDS = 15
-UPSTREAM_TIMEOUT_SECONDS = 60
-# A cached OIDC token is replaced this long before it expires.
-OIDC_REFRESH_MARGIN_SECONDS = 60
+CLIENT_TIMEOUT = 30
+OIDC_TIMEOUT = 15
+UPSTREAM_TIMEOUT = 60
+OIDC_REFRESH_MARGIN = 60  # seconds before expiry to fetch a new token
+UPSTREAM_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError)
 
 
 def log(msg):
     print(f"vendor-proxy: {msg}", file=sys.stderr, flush=True)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Return 3xx as-is: following one would send the OIDC token elsewhere."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
 def jwt_exp(token):
-    """The token's `exp` claim, or 0 when it can't be read (then it isn't cached)."""
+    """The token's `exp`, or 0 (don't cache) if it can't be read."""
     try:
         payload = token.split(".")[1]
         payload += "=" * (-len(payload) % 4)
@@ -62,7 +60,7 @@ def jwt_exp(token):
 
 
 class OidcTokenSource:
-    """Requests GitHub OIDC tokens for one audience, reusing one until shortly before it expires."""
+    """GitHub OIDC tokens for one audience, each reused until near expiry."""
 
     def __init__(self, request_url, request_token, audience):
         sep = "&" if "?" in request_url else "?"
@@ -74,47 +72,54 @@ class OidcTokenSource:
 
     def get(self):
         with self._lock:
-            if self._token and time.time() < self._exp - OIDC_REFRESH_MARGIN_SECONDS:
+            if self._token and time.time() < self._exp - OIDC_REFRESH_MARGIN:
                 return self._token
             req = urllib.request.Request(self._url, headers={
                 "Authorization": f"bearer {self._request_token}",
                 "Accept": "application/json",
             })
-            with urllib.request.urlopen(req, timeout=OIDC_TIMEOUT_SECONDS) as resp:
-                token = json.load(resp)["value"]
-            self._token = token
-            self._exp = jwt_exp(token)
-            return token
+            with OPENER.open(req, timeout=OIDC_TIMEOUT) as resp:
+                self._token = json.load(resp)["value"]
+            self._exp = jwt_exp(self._token)
+            return self._token
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "vendor-proxy"
     sys_version = ""
+    timeout = CLIENT_TIMEOUT  # a stalled client can't hold a thread forever
 
     def do_GET(self):
         if self.path == "/healthz":
             self._send(200, b'{"ok":true}')
         else:
-            self._send_error(404, "only POST is proxied")
+            self._fail(404, "only POST is proxied")
 
     def do_POST(self):
         start = time.monotonic()
-        length = self.headers.get("Content-Length")
-        if length is None or not length.isdigit():
-            # Chunked bodies aren't supported: every client this serves sends a length.
-            self._send_error(411, "Content-Length required")
+        if not hmac.compare_digest(self.headers.get(KEY_HEADER, "").encode(), self.server.key):
+            self._fail(403, f"missing or wrong {KEY_HEADER}")
             return
-        length = int(length)
-        if length > MAX_BODY_BYTES:
-            self._send_error(413, "request body too large")
+        length = self.headers.get("Content-Length", "")
+        if not (length.isascii() and length.isdigit()):
+            self._fail(411, "Content-Length required")
             return
-        body = self.rfile.read(length)
+        if int(length) > MAX_BODY_BYTES:
+            self._fail(413, "request body too large")
+            return
+        try:
+            body = self.rfile.read(int(length))
+        except OSError:
+            log("POST -> dropped (client stalled or gone mid-body)")
+            return
+        if len(body) != int(length):
+            self._fail(400, "body shorter than Content-Length")
+            return
 
         try:
             oidc_token = self.server.tokens.get()
-        except Exception as e:  # noqa: BLE001 - any failure here is a proxy problem
-            log(f"couldn't get a GitHub OIDC token ({type(e).__name__})")
-            self._send_error(502, "proxy couldn't get a GitHub OIDC token")
+        except Exception as e:  # noqa: BLE001 - every failure here is the proxy's
+            self._fail(502, f"couldn't get a GitHub OIDC token ({type(e).__name__})")
             return
 
         req = urllib.request.Request(self.server.upstream, data=body, method="POST", headers={
@@ -123,54 +128,59 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "Authorization": f"Bearer {oidc_token}",
         })
         try:
-            with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT_SECONDS) as resp:
-                status, ctype, data = resp.status, resp.headers.get("Content-Type"), resp.read()
-        except urllib.error.HTTPError as e:
-            status, ctype, data = e.code, e.headers.get("Content-Type"), e.read()
-        except (urllib.error.URLError, OSError) as e:
-            log(f"couldn't reach the vendor ({type(e).__name__})")
-            self._send_error(502, "proxy couldn't reach the vendor")
+            try:
+                resp = OPENER.open(req, timeout=UPSTREAM_TIMEOUT)
+            except urllib.error.HTTPError as e:
+                resp = e  # 4xx/5xx/3xx: pass through
+            with resp:
+                status, ctype, data = resp.getcode(), resp.headers.get("Content-Type"), resp.read()
+        except UPSTREAM_ERRORS as e:
+            self._fail(502, f"couldn't reach the vendor ({type(e).__name__})")
             return
-        self._send(status, data, ctype)
-        log(f"POST -> {status} in {time.monotonic() - start:.2f}s")
+        if self._send(status, data, ctype):
+            log(f"POST -> {status} in {time.monotonic() - start:.2f}s")
 
-    def _send(self, status, data, ctype="application/json"):
-        self.send_response_only(status)
-        self.send_header("Content-Type", ctype or "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(data)
+    def _send(self, status, data, ctype=None):
+        """Reply; False if the client has already gone."""
+        try:
+            self.send_response_only(status)
+            self.send_header("Content-Type", ctype or "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+            return True
+        except OSError:
+            log(f"{self.command} -> client gone before the {status} reply")
+            return False
 
-    def _send_error(self, status, message):
+    def _fail(self, status, message):
         self._send(status, json.dumps({"error": message}).encode())
         log(f"{self.command} -> {status} ({message})")
 
-    def log_message(self, format, *args):  # noqa: A002 - BaseHTTPRequestHandler's signature
-        # Requests are logged by do_POST/_send_error, without the request line's details.
-        pass
+    def log_message(self, format, *args):  # noqa: A002 - base class signature
+        pass  # do_POST/_fail log instead, without request details
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--upstream", required=True, help="the vendor endpoint, also the OIDC audience")
-    parser.add_argument("--bind", default="127.0.0.1", help="address to listen on")
-    parser.add_argument("--ready-file", required=True, help="where to write this proxy's URL once listening")
+    parser.add_argument("--upstream", required=True, help="vendor endpoint, also the OIDC audience")
+    parser.add_argument("--bind", default="127.0.0.1")
+    parser.add_argument("--ready-file", required=True, help="gets this proxy's URL once listening")
     args = parser.parse_args()
 
     if not args.upstream.startswith("https://"):
-        sys.exit("vendor-proxy: --upstream must be an https:// URL")
-    request_url = sys.stdin.readline().strip()
-    request_token = sys.stdin.readline().strip()
-    if not request_url or not request_token:
-        sys.exit("vendor-proxy: expected ACTIONS_ID_TOKEN_REQUEST_URL and _TOKEN on stdin "
-                 "(does the job have `id-token: write`?)")
+        sys.exit("vendor-proxy: --upstream must be https://")
+    request_url, request_token, key = (sys.stdin.readline().strip() for _ in range(3))
+    if not (request_url and request_token and key):
+        sys.exit("vendor-proxy: expected 3 lines on stdin (does the job have `id-token: write`?)")
 
     server = http.server.ThreadingHTTPServer((args.bind, 0), Handler)
     server.daemon_threads = True
     server.upstream = args.upstream
+    server.key = key.encode()
     server.tokens = OidcTokenSource(request_url, request_token, args.upstream)
-    del request_url, request_token
+    del request_url, request_token, key
 
     host, port = server.server_address[:2]
     tmp = f"{args.ready_file}.tmp"
