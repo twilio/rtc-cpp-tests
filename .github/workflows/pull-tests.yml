@@ -115,6 +115,53 @@ jobs:
           CUTOFF: ${{ needs.plan.outputs.cutoff }}
         run: python3 scripts/fetch_artifact.py
 
+      - name: Start the credential vendor proxy
+        # Tests get Twilio credentials from the credential vendor through
+        # scripts/vendor_proxy.py, which adds a GitHub OIDC token. It must start
+        # before the next step blanks ACTIONS_ID_TOKEN_REQUEST_*. Video only for now.
+        if: steps.fetch.outputs.available == 'true' && matrix.project == 'video'
+        env:
+          CONTAINERIZED: ${{ matrix.containerized }}
+        run: |
+          set -euo pipefail
+          # Hardcoded so a change of where OIDC tokens go gets reviewed.
+          upstream=https://sdk-e2e-credential-vendor-3844-dev.twil.io/vendor
+          bind=127.0.0.1
+          if [ "$CONTAINERIZED" = true ]; then
+            bind="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
+          fi
+          : "${ACTIONS_ID_TOKEN_REQUEST_URL:?the job needs id-token: write}"
+          : "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?the job needs id-token: write}"
+          # Per-job key, so only our tests (not other containers) can use the proxy.
+          key="$(openssl rand -hex 32)"
+          echo "::add-mask::$key"
+          ready="$RUNNER_TEMP/vendor-proxy.url"
+          log="$RUNNER_TEMP/vendor-proxy.log"
+          rm -f "$ready"
+          # Secrets on stdin, not env/argv (see the script's docstring).
+          printf '%s\n%s\n%s\n' "$ACTIONS_ID_TOKEN_REQUEST_URL" "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$key" \
+            | env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+                nohup python3 scripts/vendor_proxy.py --upstream "$upstream" --bind "$bind" \
+                  --ready-file "$ready" > "$log" 2>&1 &
+          for _ in $(seq 1 20); do
+            [ -s "$ready" ] && break
+            sleep 0.5
+          done
+          # The log has status lines only.
+          [ -s "$ready" ] || { echo "::error::the vendor proxy didn't start"; cat "$log"; exit 1; }
+          url="$(cat "$ready")"
+          { echo "TWILIO_TEST_VENDOR_URL=$url"; echo "TWILIO_TEST_VENDOR_KEY=$key"; } >> "$GITHUB_ENV"
+          # Check the OIDC path once (no Twilio API call); the reply holds a token, so discard it.
+          code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -X POST "$url" \
+            -H "X-Vendor-Proxy-Key: $key" -H 'Content-Type: application/json' \
+            -d '{"action":"mint-invalid-token","identity":"vendor-proxy-check","kind":"expired"}' || true)"
+          if [ "$code" = 200 ]; then
+            echo "credential vendor reachable"
+          else
+            echo "::warning::the credential vendor answered $code; tests that need Twilio credentials will fail"
+            cat "$log"
+          fi
+
       - name: Drop AWS credentials
         # The tests don't need them, so they don't run with them. With
         # `id-token: write`, the runner also gives every step the two
@@ -276,7 +323,7 @@ jobs:
             -e TEST_PATH="/opt/twilio/tests/$EXE" \
             -e AUDIO_FILE_PATH=/opt/twilio/tests/audio_dtx16.wav \
             -e TWILIO_ENVIRONMENT -e TWILIO_TEST_LOG_LEVEL -e TWILIO_TEST_WEBRTC_LOG_LEVEL \
-            -e TWILIO_TEST_WEBRTC_TRACE_EVENT_LOGGING \
+            -e TWILIO_TEST_WEBRTC_TRACE_EVENT_LOGGING -e TWILIO_TEST_VENDOR_URL -e TWILIO_TEST_VENDOR_KEY \
             -e GITHUB_STEP_SUMMARY=/out/step-summary.md \
             ${opts[@]+"${opts[@]}"} \
             rtc-cpp-containerized \
